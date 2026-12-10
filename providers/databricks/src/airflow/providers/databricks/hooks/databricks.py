@@ -71,6 +71,19 @@ SPARK_VERSIONS_ENDPOINT = ("GET", "2.1/clusters/spark-versions")
 SQL_STATEMENTS_ENDPOINT = "2.0/sql/statements"
 SQL_WAREHOUSES_ENDPOINT = "2.0/sql/warehouses"
 
+# ``2.2/jobs/runs/get`` returns at most 100 entries of these nested arrays per page and hands back a
+# ``next_page_token`` for the rest, while repeating every other field on each page. The order of the
+# entries is not the order they were declared in, so a truncated response drops an arbitrary subset.
+PAGINATED_RUN_FIELDS = ("tasks", "job_clusters")
+
+
+def _merge_run_page(run: dict[str, Any], page: dict[str, Any]) -> None:
+    """Append the paginated arrays of ``page`` to those already collected in ``run``."""
+    for field in PAGINATED_RUN_FIELDS:
+        entries = page.get(field)
+        if entries:
+            run[field] = [*run.get(field, []), *entries]
+
 
 class RunLifeCycleState(Enum):
     """
@@ -593,45 +606,72 @@ class DatabricksHook(BaseDatabricksHook):
         :param run_id: id of the run
         :return: A list of tasks
         """
-        has_more = True
-        all_tasks = []
-        page_token = ""
-        json: dict[str, Any] = {"run_id": run_id}
+        return self.get_run(run_id).get("tasks", [])
 
-        while has_more:
-            if page_token:
-                json = {**json, "page_token": page_token}
-            response = self._do_api_call(GET_RUN_ENDPOINT, json)
-            tasks = response.get("tasks", [])
-            all_tasks += tasks
-            if "next_page_token" in response:
-                page_token = response["next_page_token"]
-            else:
-                has_more = False
+    def get_run_failed_task_keys(self, run_id: int) -> list[str]:
+        """
+        Return the ``task_key`` of every sub-task of a run that is in a terminal failure state.
 
-        return all_tasks
+        Resolved from the live Databricks run rather than from Airflow's metadata DB, so it
+        reflects the actual per-task state Databricks ``repair_run`` will act on. The returned
+        keys are the values to pass as ``rerun_tasks`` to :meth:`repair_run`.
+
+        :param run_id: id of the run
+        :return: a list of Databricks ``task_key`` values for failed sub-tasks
+        """
+        failed_result_states = {"FAILED", "TIMEDOUT", "CANCELED", "MAXIMUM_CONCURRENT_RUNS_REACHED"}
+
+        # ``get_run_tasks`` returns one entry per attempt and is not ordered by attempt, so a
+        # retried or already-repaired task appears several times under the same ``task_key``. Keep
+        # only the latest attempt per key (sort by ``start_time``, same idiom as
+        # ``DatabricksTaskBaseOperator._get_current_databricks_task``) before judging its state, so
+        # the result never contains duplicate keys — Databricks rejects duplicates in
+        # ``rerun_tasks`` — and a task whose latest attempt succeeded is not reported as failed.
+        # Never-started sub-tasks omit ``start_time`` or send null; treat those as 0.
+        sorted_tasks = sorted(self.get_run_tasks(run_id), key=lambda task: task.get("start_time") or 0)
+        latest_by_key = {task["task_key"]: task for task in sorted_tasks}
+
+        failed_task_keys = []
+        for task_key, task in latest_by_key.items():
+            state = task.get("state", {})
+            if (
+                state.get("result_state") in failed_result_states
+                or state.get("life_cycle_state") == "INTERNAL_ERROR"
+            ):
+                failed_task_keys.append(task_key)
+        return failed_task_keys
 
     def get_run(self, run_id: int) -> dict[str, Any]:
         """
         Retrieve run information.
 
         :param run_id: id of the run
-        :return: state of the run
+        :return: state of the run, with every page of the paginated arrays collected
         """
-        json = {"run_id": run_id}
-        response = self._do_api_call(GET_RUN_ENDPOINT, json)
-        return response
+        json: dict[str, Any] = {"run_id": run_id}
+        run = self._do_api_call(GET_RUN_ENDPOINT, json)
+        page_token = run.pop("next_page_token", None)
+        while page_token:
+            page = self._do_api_call(GET_RUN_ENDPOINT, {**json, "page_token": page_token})
+            _merge_run_page(run, page)
+            page_token = page.get("next_page_token")
+        return run
 
     async def a_get_run(self, run_id: int) -> dict[str, Any]:
         """
         Async version of `get_run`.
 
         :param run_id: id of the run
-        :return: state of the run
+        :return: state of the run, with every page of the paginated arrays collected
         """
-        json = {"run_id": run_id}
-        response = await self._a_do_api_call(GET_RUN_ENDPOINT, json)
-        return response
+        json: dict[str, Any] = {"run_id": run_id}
+        run = await self._a_do_api_call(GET_RUN_ENDPOINT, json)
+        page_token = run.pop("next_page_token", None)
+        while page_token:
+            page = await self._a_do_api_call(GET_RUN_ENDPOINT, {**json, "page_token": page_token})
+            _merge_run_page(run, page)
+            page_token = page.get("next_page_token")
+        return run
 
     def get_run_state_str(self, run_id: int) -> str:
         """
@@ -837,6 +877,19 @@ class DatabricksHook(BaseDatabricksHook):
         :param warehouse_id: ID of the SQL warehouse.
         """
         self._do_api_call(("POST", f"{SQL_WAREHOUSES_ENDPOINT}/{warehouse_id}/stop"))
+
+    def edit_warehouse(self, warehouse_id: str, json: dict[str, Any]) -> None:
+        """
+        Update the configuration of a Databricks SQL warehouse.
+
+        See the `SQL Warehouses edit API
+        <https://docs.databricks.com/api/warehouses/v1/edit-warehouse>`_.
+
+        :param warehouse_id: ID of the SQL warehouse.
+        :param json: Request body for the SQL Warehouses edit API, forwarded as provided.
+        :return: ``None`` when the request succeeds, without waiting for configuration changes to finish.
+        """
+        self._do_api_call(("POST", f"{SQL_WAREHOUSES_ENDPOINT}/{warehouse_id}/edit"), json)
 
     def install(self, json: dict) -> None:
         """

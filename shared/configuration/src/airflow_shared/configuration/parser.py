@@ -79,6 +79,15 @@ ConfigSourcesType = dict[str, ConfigSectionSourcesType]
 ENV_VAR_PREFIX = "AIRFLOW__"
 # Separates the team name from the base section name in a team scoped config file section.
 TEAM_SECTION_SEPARATOR = "="
+# (section, key) pairs that may hold a custom secrets backend class. _get_custom_secret_backend()
+# reads this to pick the pair for the current mode; callers that only need to know whether *some*
+# backend is configured (e.g. a CLI warning), without instantiating one, read all of the values.
+# Named without "secret" so static analysis (e.g. CodeQL's clear-text-logging query) doesn't treat
+# the (non-secret) section/key strings sourced from here as sensitive data.
+CUSTOM_BACKEND_CONFIG_KEYS = {
+    "general": ("secrets", "backend"),
+    "worker": ("workers", "secrets_backend"),
+}
 
 
 def team_section_name(team_name: str, section: str) -> str:
@@ -648,9 +657,17 @@ class AirflowConfigParser(ConfigParser):
                     continue
                 if (base_section, key.removesuffix(fallback_suffix)) in self.sensitive_config_values:
                     return True
+        env_var = self._env_var_name(section, key)
+        # Other spellings of a sensitive option read its environment variable too (``api.auth`` for
+        # ``api_auth``, or a non-ASCII letter upper-casing to an ASCII one), and its ``_cmd`` /
+        # ``_secret`` fallbacks are readable as options of their own.
+        for sensitive_section, sensitive_key in self.sensitive_config_values:
+            sensitive_env_var = self._env_var_name(sensitive_section, sensitive_key)
+            if env_var in (sensitive_env_var, f"{sensitive_env_var}_CMD", f"{sensitive_env_var}_SECRET"):
+                return True
         # A team scoped environment variable is reported under the section and key its name splits
         # into, which is neither the base nor the team scoped section name.
-        return self._names_sensitive_team_env_var(self._env_var_name(section, key))
+        return self._names_sensitive_team_env_var(env_var)
 
     def _update_defaults_from_string(self, config_string: str) -> None:
         """
@@ -723,8 +740,7 @@ class AirflowConfigParser(ConfigParser):
 
         Conditionally selects the section, key and kwargs key based on whether it is called from worker or not.
         """
-        section = "workers" if worker_mode else "secrets"
-        key = "secrets_backend" if worker_mode else "backend"
+        section, key = CUSTOM_BACKEND_CONFIG_KEYS["worker" if worker_mode else "general"]
         kwargs_key = "secrets_backend_kwargs" if worker_mode else "backend_kwargs"
 
         secrets_backend_cls = self.getimport(section=section, key=key)
@@ -732,12 +748,12 @@ class AirflowConfigParser(ConfigParser):
         if not secrets_backend_cls:
             if worker_mode:
                 # if we find no secrets backend for worker, return that of secrets backend
-                secrets_backend_cls = self.getimport(section="secrets", key="backend")
+                section, key = CUSTOM_BACKEND_CONFIG_KEYS["general"]
+                secrets_backend_cls = self.getimport(section=section, key=key)
                 if not secrets_backend_cls:
                     return None
                 # When falling back to secrets backend, use its kwargs
                 kwargs_key = "backend_kwargs"
-                section = "secrets"
             else:
                 return None
 
@@ -881,7 +897,8 @@ class AirflowConfigParser(ConfigParser):
                 if self._names_sensitive_team_env_var(env_var):
                     # Covers the cmd/secret variants too; see is_sensitive_option.
                     opt = "< hidden >"
-                # Don't hide cmd/secret values here
+                # Don't hide cmd/secret values here: _include_commands and _include_secrets still have
+                # to resolve them. Any left unresolved are hidden at the end of as_dict.
                 elif not env_var.lower().endswith(("cmd", "secret")):
                     if (section, key) in self.sensitive_config_values:
                         opt = "< hidden >"

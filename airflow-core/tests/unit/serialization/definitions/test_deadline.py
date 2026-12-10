@@ -22,7 +22,13 @@ from datetime import timedelta
 import pytest
 
 from airflow.models.variable import Variable
-from airflow.serialization.definitions.deadline import SerializedVariableInterval
+from airflow.sdk.definitions.deadline import DeadlineReference
+from airflow.serialization.decoders import decode_deadline_reference
+from airflow.serialization.definitions.deadline import (
+    SerializedReferenceModels,
+    SerializedVariableInterval,
+)
+from airflow.serialization.encoders import encode_deadline_reference
 
 
 class TestVariableInterval:
@@ -43,12 +49,25 @@ class TestVariableInterval:
 
         assert interval.resolve() == expected
 
+    def test_resolve_forwards_session(self, mocker):
+        """The scheduler resolves intervals while holding an open transaction, so the caller's
+        session has to reach ``Variable.get`` rather than open a new session."""
+        expected_seconds = 42
+        mock_get = mocker.patch.object(Variable, "get", return_value=str(expected_seconds))
+        session = mocker.MagicMock()
+
+        interval = SerializedVariableInterval(key="test_interval")
+
+        assert interval.resolve(session=session) == timedelta(seconds=expected_seconds)
+        mock_get.assert_called_once_with("test_interval", session=session)
+
     @pytest.mark.parametrize(
         ("value", "raise_missing", "match"),
         [
             (None, True, "not found"),
             ("abc", False, "must be an integer"),
             ("", False, "must be an integer"),
+            ("99999999999999", False, "too large to be a valid interval"),
         ],
     )
     def test_resolve_invalid(self, mocker, value, raise_missing, match):
@@ -65,3 +84,36 @@ class TestVariableInterval:
 
         with pytest.raises(ValueError, match=match):
             interval.resolve()
+
+
+class TestDeadlineReferenceSerialization:
+    @pytest.mark.parametrize(
+        ("reference", "expected_class", "expected_timing"),
+        [
+            pytest.param(
+                DeadlineReference.DAGRUN_QUEUED_AT,
+                SerializedReferenceModels.DagRunQueuedAtDeadline,
+                "DAGRUN_QUEUED",
+                id="queued",
+            ),
+            pytest.param(
+                DeadlineReference.DAGRUN_EXECUTION_STARTED,
+                SerializedReferenceModels.DagRunExecutionStartedDeadline,
+                "DAGRUN_EXECUTION_STARTED",
+                id="execution_started",
+            ),
+        ],
+    )
+    def test_serialization_round_trip_preserves_evaluation_timing(
+        self, reference, expected_class, expected_timing
+    ):
+        encoded = encode_deadline_reference(reference)
+
+        assert encoded["reference_type"] == expected_class.__name__
+        assert encoded["evaluation_timing"] == expected_timing
+
+        decoded = decode_deadline_reference(encoded)
+
+        assert isinstance(decoded, expected_class)
+        assert decoded.evaluation_timing == expected_timing
+        assert encode_deadline_reference(decoded) == encoded

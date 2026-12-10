@@ -16,31 +16,35 @@
 # under the License.
 from __future__ import annotations
 
+from airflow.api.common.airflow_health import DetailedHealthStatus, HealthStatus
 from airflow.api_fastapi.core_api.base import BaseModel
+from airflow.jobs.job import HealthCheckResult
 
 
 class BaseInfoResponse(BaseModel):
     """Base info serializer for responses."""
 
-    status: str | None
+    status: HealthStatus | None
 
 
-class SchedulerInstanceInfoResponse(BaseInfoResponse):
+# Instances carry no status of their own: only running replicas are listed, and how healthy the set
+# of them is together is what the component's ``status`` and ``detailed_status`` report.
+class SchedulerInstanceInfoResponse(BaseModel):
     """Scheduler instance info serializer for responses."""
 
     hostname: str | None
     latest_scheduler_heartbeat: str | None
 
 
-class TriggererInstanceInfoResponse(BaseInfoResponse):
+class TriggererInstanceInfoResponse(BaseModel):
     """Triggerer instance info serializer for responses."""
 
     hostname: str | None
     latest_triggerer_heartbeat: str | None
-    team_name: str | None
+    team_names: list[str]
 
 
-class DagProcessorInstanceInfoResponse(BaseInfoResponse):
+class DagProcessorInstanceInfoResponse(BaseModel):
     """Dag processor instance info serializer for responses."""
 
     hostname: str | None
@@ -48,11 +52,21 @@ class DagProcessorInstanceInfoResponse(BaseInfoResponse):
     bundle_names: list[str] | None
 
 
+class ExecutorInstanceInfoResponse(BaseModel):
+    """Executor instance info serializer for responses."""
+
+    hostname: str | None
+    executor: str | None
+    latest_executor_heartbeat: str | None
+    team_names: list[str]
+    health_check_result: HealthCheckResult | None
+
+
 class SchedulerInfoResponse(BaseInfoResponse):
     """Scheduler info serializer for responses."""
 
     latest_scheduler_heartbeat: str | None
-    detailed_status: str | None
+    detailed_status: DetailedHealthStatus | None
     instances: list[SchedulerInstanceInfoResponse] | None = None
 
 
@@ -60,7 +74,7 @@ class TriggererInfoResponse(BaseInfoResponse):
     """Triggerer info serializer for responses."""
 
     latest_triggerer_heartbeat: str | None
-    detailed_status: str | None
+    detailed_status: DetailedHealthStatus | None
     instances: list[TriggererInstanceInfoResponse] | None = None
 
 
@@ -68,8 +82,16 @@ class DagProcessorInfoResponse(BaseInfoResponse):
     """DagProcessor info serializer for responses."""
 
     latest_dag_processor_heartbeat: str | None
-    detailed_status: str | None
+    detailed_status: DetailedHealthStatus | None
     instances: list[DagProcessorInstanceInfoResponse] | None = None
+
+
+class ExecutorInfoResponse(BaseInfoResponse):
+    """Executor info serializer for responses."""
+
+    latest_executor_heartbeat: str | None
+    detailed_status: DetailedHealthStatus | None
+    instances: list[ExecutorInstanceInfoResponse] | None = None
 
 
 class HealthInfoResponse(BaseModel):
@@ -79,3 +101,4 @@ class HealthInfoResponse(BaseModel):
     scheduler: SchedulerInfoResponse
     triggerer: TriggererInfoResponse
     dag_processor: DagProcessorInfoResponse | None = None
+    executor: ExecutorInfoResponse | None = None
